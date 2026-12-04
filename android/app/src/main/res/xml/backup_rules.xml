@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- El token cifrado depende de una clave del Keystore que no se restaura en otro dispositivo:
+     se excluye del backup para evitar un estado corrupto tras restaurar. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="padlink_secure.xml" />
+</full-backup-content>

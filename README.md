@@ -81,6 +81,8 @@ El diseño completo está documentado; la implementación cubre el camino princi
 > **Aviso:** este código se escribió sin poder compilarlo (sin toolchain de Rust ni de Android en el entorno).
 > Si algo no compila, lo más probable es un detalle de API en `vigem-client 0.1` / `evdev 0.12` (`src/platform/`)
 > o una versión de dependencia en `android/`. Los tests de `cargo test` cubren el protocolo y las sesiones.
+## opcional
+Para contribuciones, aportes, dudas o inquietudes, escribe al correo elisaulac@ufps.edu.co
 
 ## Licencia
 

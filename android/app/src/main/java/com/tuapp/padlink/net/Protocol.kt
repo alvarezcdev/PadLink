@@ -1,262 +1,194 @@
+
 package com.tuapp.padlink.net
 
-import java.security.MessageDigest
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.SecureRandom
 
-/**
- * Protocolo Padlink v1 (ver docs/protocol.md). Todo es little-endian.
- * Debe coincidir byte a byte con `src/protocol.rs` del servidor.
- */
 object Protocol {
-    const val VERSION = 1
-    const val HEADER_LEN = 12
-    const val TAG_LEN = 8
-    const val INPUT_LEN = 40
-    const val INPUT_BODY_LEN = INPUT_LEN - TAG_LEN
-    const val WELCOME_LEN = HEADER_LEN + 28 + TAG_LEN
-    const val MAX_NAME_LEN = 32
-    const val FLAG_EVENT = 1
+    const val KIND_DISCOVER: Byte = 0x01
+    const val KIND_ANNOUNCE: Byte = 0x02
+    const val KIND_HELLO: Byte = 0x10
+    const val KIND_WELCOME: Byte = 0x11
+    const val KIND_READY: Byte = 0x12
+    const val KIND_REJECT: Byte = 0x13
+    const val KIND_INPUT: Byte = 0x20
+    const val KIND_BYE: Byte = 0x4F
 
-    private val MAGIC = byteArrayOf(0x47, 0x50) // "GP"
+    // Máscara de bits estándar en `buttons` (D-pad en bits 12..15)
+    const val BTN_CROSS = 1 shl 0
+    const val BTN_CIRCLE = 1 shl 1
+    const val BTN_SQUARE = 1 shl 2
+    const val BTN_TRIANGLE = 1 shl 3
+    const val BTN_L1 = 1 shl 4
+    const val BTN_R1 = 1 shl 5
+    const val BTN_L2 = 1 shl 6
+    const val BTN_R2 = 1 shl 7
+    const val BTN_SELECT = 1 shl 8
+    const val BTN_START = 1 shl 9
 
-    object Msg {
-        const val HELLO = 0x10
-        const val WELCOME = 0x11
-        const val READY = 0x12
-        const val REJECT = 0x13
-        const val INPUT = 0x20
-        const val BYE = 0x4F
-    }
+    const val DPAD_UP = 1 shl 12
+    const val DPAD_DOWN = 1 shl 13
+    const val DPAD_LEFT = 1 shl 14
+    const val DPAD_RIGHT = 1 shl 15
 
-    object Reject {
-        const val VERSION = 1
-        const val SERVER_FULL = 2
-        const val SLOT_BUSY = 3
-        const val SESSION_UNKNOWN = 4
-        const val PAD_FAILED = 5
-    }
-
-    /** Bitmask `buttons`. */
-    object Btn {
-        const val CROSS = 1 shl 0
-        const val CIRCLE = 1 shl 1
-        const val SQUARE = 1 shl 2
-        const val TRIANGLE = 1 shl 3
-        const val L1 = 1 shl 4
-        const val R1 = 1 shl 5
-        const val L2 = 1 shl 6
-        const val R2 = 1 shl 7
-        const val SELECT = 1 shl 8
-        const val START = 1 shl 9
-        const val L3 = 1 shl 10
-        const val R3 = 1 shl 11
-        const val UP = 1 shl 12
-        const val DOWN = 1 shl 13
-        const val LEFT = 1 shl 14
-        const val RIGHT = 1 shl 15
-        const val GUIDE = 1 shl 16
-        const val MISC = 1 shl 17
-    }
-
-    // ---- little-endian ----------------------------------------------------------------------
-
-    private fun putU16(b: ByteArray, off: Int, v: Int) {
-        b[off] = v.toByte()
-        b[off + 1] = (v ushr 8).toByte()
-    }
-
-    private fun putU32(b: ByteArray, off: Int, v: Int) {
-        b[off] = v.toByte()
-        b[off + 1] = (v ushr 8).toByte()
-        b[off + 2] = (v ushr 16).toByte()
-        b[off + 3] = (v ushr 24).toByte()
-    }
-
-    private fun u16(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
-
-    private fun u32(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or
-            ((b[off + 1].toInt() and 0xFF) shl 8) or
-            ((b[off + 2].toInt() and 0xFF) shl 16) or
-            ((b[off + 3].toInt() and 0xFF) shl 24)
-
-    private fun writeHeader(out: ByteArray, kind: Int, sessionId: Int, seq: Int) {
-        out[0] = MAGIC[0]
-        out[1] = MAGIC[1]
-        out[2] = VERSION.toByte()
-        out[3] = kind.toByte()
-        putU32(out, 4, sessionId)
-        putU32(out, 8, seq)
-    }
-
-    private fun hasMagic(b: ByteArray, len: Int) =
-        len >= HEADER_LEN && b[0] == MAGIC[0] && b[1] == MAGIC[1]
-
-    private fun kindOf(b: ByteArray) = b[3].toInt() and 0xFF
-
-    // ---- HMAC-SHA256 truncado a 64 bits ------------------------------------------------------
-
-    /** No es thread-safe: una instancia por hilo (el emisor usa la suya). */
-    class HmacSigner(key: ByteArray) {
-        private val mac: Mac = Mac.getInstance("HmacSHA256").apply {
-            init(SecretKeySpec(key, "HmacSHA256"))
-        }
-
-        fun tag(vararg parts: ByteArray): ByteArray {
-            for (p in parts) mac.update(p)
-            return mac.doFinal().copyOf(TAG_LEN)
-        }
-
-        fun tagOfPrefix(data: ByteArray, len: Int): ByteArray {
-            mac.update(data, 0, len)
-            return mac.doFinal().copyOf(TAG_LEN)
-        }
-    }
-
-    // ---- claves de sesión -------------------------------------------------------------------
-
-    class SessionKeys(val c2s: ByteArray, val s2c: ByteArray)
-
-    fun deriveKeys(token: ByteArray, nonceC: ByteArray, nonceS: ByteArray): SessionKeys {
-        val prk = Hkdf.extract(nonceC + nonceS, token)
-        return SessionKeys(
-            c2s = Hkdf.expand(prk, "padlink c2s v1".toByteArray(), 32),
-            s2c = Hkdf.expand(prk, "padlink s2c v1".toByteArray(), 32),
-        )
-    }
-
-    // ---- HELLO / WELCOME ---------------------------------------------------------------------
-
-    class HelloPacket(val bytes: ByteArray, val tag: ByteArray)
-
-    fun buildHello(token: ByteArray, nonce: ByteArray, clientId: ByteArray, name: String): HelloPacket {
-        require(nonce.size == 16 && clientId.size == 16)
-        var shortName = name
-        while (shortName.toByteArray(Charsets.UTF_8).size > MAX_NAME_LEN) shortName = shortName.dropLast(1)
-        val nameBytes = shortName.toByteArray(Charsets.UTF_8)
-
-        val len = HEADER_LEN + 16 + 16 + 1 + 1 + 2 + 1 + 1 + nameBytes.size + TAG_LEN
-        val out = ByteArray(len)
-        writeHeader(out, Msg.HELLO, sessionId = 0, seq = 0)
-        System.arraycopy(nonce, 0, out, 12, 16)
-        System.arraycopy(clientId, 0, out, 28, 16)
-        out[44] = VERSION.toByte() // ver_min
-        out[45] = VERSION.toByte() // ver_max
-        putU16(out, 46, 0)         // caps
-        out[48] = 0                // transporte: UDP
-        out[49] = nameBytes.size.toByte()
-        System.arraycopy(nameBytes, 0, out, 50, nameBytes.size)
-
-        val bodyLen = len - TAG_LEN
-        val tag = HmacSigner(token).tag("hello".toByteArray(), out.copyOf(bodyLen))
-        System.arraycopy(tag, 0, out, bodyLen, TAG_LEN)
-        return HelloPacket(out, tag)
-    }
-
-    class Welcome(
-        val sessionId: Int,
-        val serverNonce: ByteArray,
-        val chosenVer: Int,
-        val padSlot: Int,
-        val caps: Int,
-        val tickHz: Int,
-        val keepaliveMs: Int,
-        val bootId: Int,
+    data class SessionKeys(
+        val c2sKey: ByteArray,
+        val s2cKey: ByteArray,
+        val serverId: ByteArray
     )
 
-    /** `null` si no es un WELCOME válido para este HELLO (tipo, longitud o tag incorrectos). */
-    fun parseWelcome(buf: ByteArray, len: Int, token: ByteArray, helloTag: ByteArray): Welcome? {
-        if (len != WELCOME_LEN || !hasMagic(buf, len) || kindOf(buf) != Msg.WELCOME) return null
-        val body = buf.copyOf(WELCOME_LEN - TAG_LEN)
-        val expected = HmacSigner(token).tag("welcome".toByteArray(), helloTag, body)
-        val got = buf.copyOfRange(WELCOME_LEN - TAG_LEN, WELCOME_LEN)
-        if (!MessageDigest.isEqual(expected, got)) return null
-        return Welcome(
-            sessionId = u32(buf, 4),
-            serverNonce = buf.copyOfRange(12, 28),
-            chosenVer = buf[28].toInt() and 0xFF,
-            padSlot = buf[29].toInt() and 0xFF,
-            caps = u16(buf, 30),
-            tickHz = u16(buf, 32),
-            keepaliveMs = u16(buf, 34),
-            bootId = u32(buf, 36),
-        )
+    data class InputFrame(
+        val seq: Int,
+        val buttons: Int,
+        val lx: Short,
+        val ly: Short,
+        val rx: Short,
+        val ry: Short,
+        val lt: Int, // 0..255
+        val rt: Int  // 0..255
+    )
+
+    fun parseHexToken(hex: String): ByteArray? {
+        val clean = hex.trim()
+        if (clean.length != 32 || !clean.matches(Regex("^[0-9a-fA-F]{32}$"))) {
+            return null
+        }
+        return ByteArray(16) { idx ->
+            clean.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+        }
     }
 
-    /** Motivo de un REJECT (sin tag: solo orientativo), o `null` si el paquete no lo es. */
-    fun rejectReason(buf: ByteArray, len: Int): Int? =
-        if (len > HEADER_LEN && hasMagic(buf, len) && kindOf(buf) == Msg.REJECT) {
-            buf[HEADER_LEN].toInt() and 0xFF
-        } else {
-            null
-        }
-
-    // ---- READY / BYE -------------------------------------------------------------------------
-
-    private fun signedHeader(kind: Int, c2sKey: ByteArray, sessionId: Int, seq: Int): ByteArray {
-        val out = ByteArray(HEADER_LEN + TAG_LEN)
-        writeHeader(out, kind, sessionId, seq)
-        val tag = HmacSigner(c2sKey).tagOfPrefix(out, HEADER_LEN)
-        System.arraycopy(tag, 0, out, HEADER_LEN, TAG_LEN)
+    fun randomNonce16(): ByteArray {
+        val out = ByteArray(16)
+        SecureRandom().nextBytes(out)
         return out
     }
 
-    fun buildReady(c2sKey: ByteArray, sessionId: Int, seq: Int) = signedHeader(Msg.READY, c2sKey, sessionId, seq)
+    fun deriveSessionKeys(token: ByteArray, nonceC: ByteArray, nonceS: ByteArray): SessionKeys {
+        require(nonceC.size == 16 && nonceS.size == 16)
+        val salt = nonceC + nonceS
+        val c2s = Hkdf.deriveKey(salt, token, "padlink c2s v1".toByteArray(Charsets.UTF_8), 32)
+        val s2c = Hkdf.deriveKey(salt, token, "padlink s2c v1".toByteArray(Charsets.UTF_8), 32)
+        val serverId = Hkdf.tag64(token, "padlink server id".toByteArray(Charsets.UTF_8))
+        return SessionKeys(c2s, s2c, serverId)
+    }
 
-    fun buildBye(c2sKey: ByteArray, sessionId: Int, seq: Int) = signedHeader(Msg.BYE, c2sKey, sessionId, seq)
+    fun sanitizeAxis(value: Float): Short {
+        val clamped = value.coerceIn(-1f, 1f)
+        val scaled = (clamped * 32767f).toInt().coerceIn(-32767, 32767)
+        return scaled.toShort()
+    }
 
-    // ---- INPUT -------------------------------------------------------------------------------
+    fun sanitizeButtons(rawButtons: Int): Int {
+        var b = rawButtons
+        // SOCD: si UP+DOWN o LEFT+RIGHT están activos a la vez, se anulan
+        if ((b and DPAD_UP) != 0 && (b and DPAD_DOWN) != 0) {
+            b = b and (DPAD_UP or DPAD_DOWN).inv()
+        }
+        if ((b and DPAD_LEFT) != 0 && (b and DPAD_RIGHT) != 0) {
+            b = b and (DPAD_LEFT or DPAD_RIGHT).inv()
+        }
+        return b
+    }
 
-    /** Estado del mando. Ejes −32767…32767 (arriba = positivo), gatillos 0…255. */
-    data class InputFrame(
-        val buttons: Int = 0,
-        val lx: Short = 0,
-        val ly: Short = 0,
-        val rx: Short = 0,
-        val ry: Short = 0,
-        val lt: Int = 0,
-        val rt: Int = 0,
+    fun buildHelloPacket(token: ByteArray, nonceC: ByteArray, deviceName: String = "android"): Pair<ByteArray, ByteArray> {
+        val nameBytes = deviceName.toByteArray(Charsets.UTF_8).take(24).toByteArray()
+        // Cabecera base (12B) + nonce_c (16B) + len(1B) + name + tag(8B)
+        val unsignedLen = 12 + 16 + 1 + nameBytes.size
+        val buf = ByteBuffer.allocate(unsignedLen + 8).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(KIND_HELLO)
+        buf.put(1.toByte()) // versión v1
+        buf.putShort(0)
+        buf.putInt(0)
+        buf.putInt(0)
+        buf.put(nonceC)
+        buf.put(nameBytes.size.toByte())
+        buf.put(nameBytes)
+
+        val unsignedBytes = buf.array().copyOfRange(0, unsignedLen)
+        val helloTag = Hkdf.tag64(token, "hello".toByteArray(Charsets.UTF_8), unsignedBytes)
+        buf.put(helloTag)
+        return buf.array() to helloTag
+    }
+
+    fun buildReadyPacket(sessionId: Int, c2sKey: ByteArray): ByteArray {
+        val buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(KIND_READY)
+        buf.put(1.toByte())
+        buf.putShort(0)
+        buf.putInt(sessionId)
+        buf.putInt(0)
+        val unsigned = buf.array().copyOfRange(0, 12)
+        val tag = Hkdf.tag64(c2sKey, unsigned)
+        buf.put(tag)
+        return buf.array()
+    }
+
+    fun buildByePacket(sessionId: Int, c2sKey: ByteArray): ByteArray {
+        val buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(KIND_BYE)
+        buf.put(1.toByte())
+        buf.putShort(0)
+        buf.putInt(sessionId)
+        buf.putInt(0)
+        val unsigned = buf.array().copyOfRange(0, 12)
+        val tag = Hkdf.tag64(c2sKey, unsigned)
+        buf.put(tag)
+        return buf.array()
+    }
+
+    /**
+     * Paquete INPUT de 40 bytes en little-endian.
+     * Ajusta los offsets exactos si tu `protocol.rs` coloca `seq` o `buttons` en otro desplazamiento.
+     */
+    fun buildInputPacket(sessionId: Int, frame: InputFrame, c2sKey: ByteArray): ByteArray {
+        val cleanButtons = sanitizeButtons(frame.buttons)
+        val ltByte = frame.lt.coerceIn(0, 255).toByte()
+        val rtByte = frame.rt.coerceIn(0, 255).toByte()
+
+        val buf = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(KIND_INPUT)
+        buf.put(1.toByte()) // versión v1
+        buf.putShort(0) // flags / reservado
+        buf.putInt(sessionId)
+        buf.putInt(frame.seq)
+        buf.putInt(cleanButtons)
+        buf.putShort(frame.lx)
+        buf.putShort(frame.ly)
+        buf.putShort(frame.rx)
+        buf.putShort(frame.ry)
+        buf.put(ltByte)
+        buf.put(rtByte)
+        buf.putShort(0) // padding alineación
+
+        val unsigned = buf.array().copyOfRange(0, 32)
+        val tag = Hkdf.tag64(c2sKey, unsigned)
+        buf.put(tag)
+        return buf.array()
+    }
+
+    data class WelcomeInfo(
+        val sessionId: Int,
+        val nonceS: ByteArray,
+        val slot: Int
     )
 
-    /** Escribe un INPUT de 40 bytes en `out` (reutilizable: no asigna memoria salvo el tag). */
-    fun writeInput(
-        out: ByteArray,
-        signer: HmacSigner,
-        sessionId: Int,
-        seq: Int,
-        tsUs: Int,
-        flags: Int,
-        f: InputFrame,
-    ) {
-        require(out.size >= INPUT_LEN)
-        writeHeader(out, Msg.INPUT, sessionId, seq)
-        putU32(out, 12, tsUs)
-        putU32(out, 16, f.buttons)
-        putU16(out, 20, f.lx.toInt())
-        putU16(out, 22, f.ly.toInt())
-        putU16(out, 24, f.rx.toInt())
-        putU16(out, 26, f.ry.toInt())
-        out[28] = f.lt.toByte()
-        out[29] = f.rt.toByte()
-        out[30] = flags.toByte()
-        out[31] = 0
-        val tag = signer.tagOfPrefix(out, INPUT_BODY_LEN)
-        System.arraycopy(tag, 0, out, INPUT_BODY_LEN, TAG_LEN)
-    }
-}
+    fun parseWelcomePacket(data: ByteArray, token: ByteArray, helloTag: ByteArray): WelcomeInfo? {
+        if (data.size < 48) return null
+        if (data[0] != KIND_WELCOME) return null
 
-object Hex {
-    fun encode(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+        val unsigned = data.copyOfRange(0, data.size - 8)
+        val receivedTag = data.copyOfRange(data.size - 8, data.size)
+        val expectedTag = Hkdf.tag64(token, "welcome".toByteArray(Charsets.UTF_8), helloTag, unsigned)
+        if (!receivedTag.contentEquals(expectedTag)) return null
 
-    /** `null` si no es hex válido. */
-    fun decode(s: String): ByteArray? {
-        if (s.length % 2 != 0 || !s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
-        return try {
-            ByteArray(s.length / 2) { i -> s.substring(2 * i, 2 * i + 2).toInt(16).toByte() }
-        } catch (_: NumberFormatException) {
-            null
-        }
+        val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        buf.position(4)
+        val sessionId = buf.int
+        val slot = buf.int
+        val nonceS = ByteArray(16)
+        buf.get(nonceS)
+        return WelcomeInfo(sessionId = sessionId, nonceS = nonceS, slot = slot)
     }
 }

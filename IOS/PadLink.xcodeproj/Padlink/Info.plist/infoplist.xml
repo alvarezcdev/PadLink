@@ -1,0 +1,13 @@
+<key>NSLocalNetworkUsageDescription</key>
+<string>PadLink necesita acceso a la red local para enviar el input del gamepad a tu PC.</string>
+<key>NSBonjourServices</key>
+<array>
+    <string>_padlink._udp</string>
+</array>
+<key>UISupportedInterfaceOrientations</key>
+<array>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+</array>
+<key>UIRequiresFullScreen</key>
+<true/>

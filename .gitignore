@@ -1,6 +1,10 @@
 # Rust
 /target
 
+# C++ (CMake)
+native/build/
+build/
+
 # Secreto de emparejamiento (se genera al primer arranque del servidor)
 padlink.token
 
@@ -8,6 +12,7 @@ padlink.token
 android/.gradle/
 android/build/
 android/app/build/
+android/app/.cxx/
 android/local.properties
 android/captures/
 *.iml

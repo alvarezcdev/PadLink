@@ -62,6 +62,7 @@ class UdpClient(private val scope: CoroutineScope) {
     @Volatile private var frame = Protocol.InputFrame()
     private val dirty = AtomicBoolean(false)
     @Volatile private var sender: Sender? = null
+    @Volatile private var nativeSender: NativeSender? = null
     private var job: Job? = null
 
     fun start(cfg: ConnectionConfig) {
@@ -84,6 +85,7 @@ class UdpClient(private val scope: CoroutineScope) {
         frame = f
         dirty.set(true)
         sender?.wake()
+        nativeSender?.update(f)
     }
 
     // ---- supervisor -----------------------------------------------------------------------
@@ -135,9 +137,13 @@ class UdpClient(private val scope: CoroutineScope) {
             setStatus(ConnectionStatus.Connected(welcome.padSlot))
 
             val failed = AtomicReference<String?>(null)
-            val s = Sender(socket, sessionId, keys.c2s, firstSeq = 2, failed = failed)
+            // Emisor nativo (C++) si la librería está en el APK; si no, el hilo de Kotlin.
+            val nat = NativeSender.create(socket, sessionId, keys.c2s, firstSeq = 2)
+            val s: Sender? =
+                if (nat == null) Sender(socket, sessionId, keys.c2s, firstSeq = 2, failed = failed) else null
             sender = s
-            s.start()
+            nativeSender = nat
+            if (nat != null) nat.update(frame) else s?.start()
             try {
                 val buf = ByteArray(256)
                 val rx = DatagramPacket(buf, buf.size)
@@ -145,6 +151,7 @@ class UdpClient(private val scope: CoroutineScope) {
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     failed.get()?.let { throw SessionLost(it) }
+                    nat?.failure()?.let { throw SessionLost(it) }
                     rx.length = buf.size
                     try {
                         socket.receive(rx)
@@ -160,8 +167,10 @@ class UdpClient(private val scope: CoroutineScope) {
                 }
             } finally {
                 if (sender === s) sender = null
-                s.stop()
-                runCatching { socket.send(packet(Protocol.buildBye(keys.c2s, sessionId, s.nextSeq))) }
+                if (nativeSender === nat) nativeSender = null
+                s?.stop()
+                val lastSeq = nat?.close() ?: s?.nextSeq ?: 2
+                runCatching { socket.send(packet(Protocol.buildBye(keys.c2s, sessionId, lastSeq))) }
             }
         }
     }

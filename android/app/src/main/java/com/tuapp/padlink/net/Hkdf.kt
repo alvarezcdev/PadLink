@@ -1,64 +1,41 @@
 package com.tuapp.padlink.net
 
+import java.io.ByteArrayOutputStream
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
-import kotlin.math.ceil
 
+/** HKDF-SHA256 (RFC 5869). Mismo resultado que el crate `hkdf` del servidor. */
 object Hkdf {
-    private const val ALGORITHM = "HmacSHA256"
+    private const val ALG = "HmacSHA256"
+    private const val HASH_LEN = 32
 
-    fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
-        val mac = Mac.getInstance(ALGORITHM)
-        mac.init(SecretKeySpec(key, ALGORITHM))
-        return mac.doFinal(data)
+    /** PRK = HMAC(salt, ikm). Con sal vacía el RFC usa HashLen ceros. */
+    fun extract(salt: ByteArray, ikm: ByteArray): ByteArray {
+        val key = if (salt.isEmpty()) ByteArray(HASH_LEN) else salt
+        val mac = Mac.getInstance(ALG)
+        mac.init(SecretKeySpec(key, ALG))
+        return mac.doFinal(ikm)
     }
 
-    fun tag64(key: ByteArray, vararg parts: ByteArray): ByteArray {
-        val mac = Mac.getInstance(ALGORITHM)
-        mac.init(SecretKeySpec(key, ALGORITHM))
-        for (part in parts) {
-            mac.update(part)
-        }
-        return mac.doFinal().copyOf(8)
-    }
-
-    fun extract(salt: ByteArray?, ikm: ByteArray): ByteArray {
-        val effectiveSalt = if (salt == null || salt.isEmpty()) {
-            ByteArray(32)
-        } else {
-            salt
-        }
-        return hmacSha256(effectiveSalt, ikm)
-    }
-
+    /** OKM = T(1) || T(2) || … recortado a `length` bytes (máx. 255 * 32). */
     fun expand(prk: ByteArray, info: ByteArray, length: Int): ByteArray {
-        require(length > 0) { "La longitud de salida HKDF debe ser positiva" }
-        val hashLen = 32
-        val n = ceil(length.toDouble() / hashLen).toInt()
-        require(n <= 255) { "HKDF expand excede el máximo de 255 bloques" }
-
-        val okm = ByteArray(n * hashLen)
-        var previousBlock = ByteArray(0)
-
-        for (i in 1..n) {
-            val mac = Mac.getInstance(ALGORITHM)
-            mac.init(SecretKeySpec(prk, ALGORITHM))
-            if (previousBlock.isNotEmpty()) {
-                mac.update(previousBlock)
-            }
-            if (info.isNotEmpty()) {
-                mac.update(info)
-            }
-            mac.update(i.toByte())
-            previousBlock = mac.doFinal()
-            System.arraycopy(previousBlock, 0, okm, (i - 1) * hashLen, hashLen)
+        require(length in 1..(255 * HASH_LEN)) { "longitud HKDF inválida" }
+        val mac = Mac.getInstance(ALG)
+        mac.init(SecretKeySpec(prk, ALG))
+        val out = ByteArrayOutputStream()
+        var t = ByteArray(0)
+        var counter = 1
+        while (out.size() < length) {
+            mac.update(t)
+            mac.update(info)
+            mac.update(counter.toByte())
+            t = mac.doFinal() // doFinal() deja el Mac listo con la misma clave
+            out.write(t)
+            counter++
         }
-
-        return okm.copyOf(length)
+        return out.toByteArray().copyOf(length)
     }
 
-    fun deriveKey(salt: ByteArray, ikm: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
-        val prk = extract(salt, ikm)
-        return expand(prk, info, length)
-    }
+    fun derive(salt: ByteArray, ikm: ByteArray, info: ByteArray, length: Int): ByteArray =
+        expand(extract(salt, ikm), info, length)
 }

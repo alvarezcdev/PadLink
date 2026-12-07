@@ -14,6 +14,8 @@ Usa tu celular Android como gamepad de tu PC, pensado para emuladores **PPSSPP**
 padlink/
 ├── Cargo.toml · src/ · examples/     servidor Rust (daemon)
 ├── docs/protocol.md                  formato del protocolo en el cable
+├── native/                           C++17: núcleo del protocolo, emisor nativo y herramientas (probe)
+├── tests/vectors.rs                  test de paridad con los vectores comunes
 ├── android/                          app Android (Gradle + Jetpack Compose)
 ├── LICENSE                           licencia del proyecto
 └── padlink.token                     se genera al primer arranque del servidor (NO se commitea)
@@ -63,6 +65,18 @@ SDL lo mapea solo. Si usas Steam Input, excluye el dispositivo para evitar mando
 Detalles de latencia ya incluidos: envío a 125 Hz con deadline absoluto + envío inmediato al cambiar el
 estado, `WifiLock` de baja latencia, `requestUnbufferedDispatch`, DSCP EF y pantalla siempre encendida.
 
+## Herramientas C++ (`native/`)
+
+```sh
+cmake -S native -B native/build && cmake --build native/build && ctest --test-dir native/build --output-on-failure
+native/build/padlink_probe discover                          # busca servidores en la LAN
+native/build/padlink_probe run 192.168.1.20:38400 <token> 10 # prueba el servidor sin el teléfono
+```
+
+El mismo código C++ (`native/core`, `native/sender`) se compila en la app como `libpadlink_native.so`: un hilo
+propio manda el estado a 125 Hz sin pausas del recolector de basura. Detalles en [docs/native.md](docs/native.md).
+Los vectores de prueba (`docs/test-vectors.json`) los comparten C++, Rust y Kotlin.
+
 ## Seguridad
 
 * El token nunca viaja por la red: solo deriva las claves de sesión (HKDF-SHA256).
@@ -81,8 +95,6 @@ El diseño completo está documentado; la implementación cubre el camino princi
 > **Aviso:** este código se escribió sin poder compilarlo (sin toolchain de Rust ni de Android en el entorno).
 > Si algo no compila, lo más probable es un detalle de API en `vigem-client 0.1` / `evdev 0.12` (`src/platform/`)
 > o una versión de dependencia en `android/`. Los tests de `cargo test` cubren el protocolo y las sesiones.
-## opcional
-Para contribuciones, aportes, dudas o inquietudes, escribe al correo elisaulac@ufps.edu.co
 
 ## Licencia
 
